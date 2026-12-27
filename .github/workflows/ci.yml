@@ -1,0 +1,30 @@
+name: CI
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  offline:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: cargo +stable fetch --locked
+      - name: Check all resolved licenses
+        run: |
+          cargo +stable metadata --frozen --format-version 1 | python3 -c '
+          import sys,json
+          for package in json.load(sys.stdin)["packages"]:
+              print(package["name"], package["license"])
+              if package["license"] not in ("MIT", "MIT OR Apache-2.0", "Apache-2.0"):
+                  sys.exit("Review license before adding dependency")'
+      - run: cargo +stable fmt --check
+      - run: cargo +stable clippy --frozen --all-targets -- -D warnings
+      - run: cargo +stable test --frozen
+      - run: cargo +stable build --release --frozen

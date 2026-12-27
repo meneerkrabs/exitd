@@ -1,0 +1,10 @@
+[package]
+name = "exitd"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+description = "Bounded local worker supervision for Linux and macOS"
+
+[dependencies]
+libc = "0.2"
