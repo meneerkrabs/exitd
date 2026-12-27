@@ -1,6 +1,8 @@
 use std::{collections::HashSet, env, io, process::ExitCode, time::Duration};
-const HELP: &str = "exitd run [--attempts N] [--timeout-ms N] [--grace-ms N] [--delay-ms N] [--cap-ms N] -- PROGRAM [ARG ...]\nexitd status (in the same working directory)";
+const HELP: &str = "exitd run [--start-after-ms N] [--heartbeat-ms N] [--attempts N] [--timeout-ms N] [--grace-ms N] [--delay-ms N] [--cap-ms N] -- PROGRAM [ARG ...]\nexitd status (in the same working directory)";
 struct Config {
+    start_after: Duration,
+    heartbeat: Option<Duration>,
     attempts: u64,
     timeout: Duration,
     grace: Duration,
@@ -11,6 +13,8 @@ struct Config {
 fn config(mut args: impl Iterator<Item = String>) -> io::Result<Config> {
     let mut seen = HashSet::new();
     let mut c = Config {
+        start_after: Duration::ZERO,
+        heartbeat: None,
         attempts: 3,
         timeout: Duration::from_secs(300),
         grace: Duration::from_secs(2),
@@ -34,6 +38,8 @@ fn config(mut args: impl Iterator<Item = String>) -> io::Result<Config> {
             .ok_or_else(invalid)?;
         let d = Duration::from_millis(n);
         match key.as_str() {
+            "--start-after-ms" => c.start_after = d,
+            "--heartbeat-ms" => c.heartbeat = Some(d),
             "--attempts" if n <= 100 => c.attempts = n,
             "--timeout-ms" => c.timeout = d,
             "--grace-ms" if n <= 60000 => c.grace = d,
@@ -137,6 +143,14 @@ fn install() -> io::Result<()> {
     Ok(())
 }
 const TICK: Duration = Duration::from_millis(10);
+// A pulse is a one-shot notification. Never open or follow a worker path.
+fn take_pulse() -> io::Result<bool> {
+    match fs::remove_file(".exitd.beat") {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
 struct Worker {
     child: Child,
     reaped: bool,
@@ -180,11 +194,21 @@ impl Worker {
     fn monitor(mut self, c: &Config, attempt: u64) -> io::Result<&'static str> {
         let start = Instant::now();
         publish("running", attempt, self.child.id(), Duration::ZERO)?;
+        let mut last = start;
+        let mut unhealthy = false;
         while !self.exited()? && !stopping() && start.elapsed() < c.timeout {
+            if let Some(limit) = c.heartbeat {
+                if take_pulse()? {
+                    last = Instant::now();
+                } else if last.elapsed() >= limit {
+                    unhealthy = true;
+                    break;
+                }
+            }
             thread::sleep(TICK);
         }
-        let timed_out = !self.exited()?;
-        if timed_out {
+        let terminating = !self.exited()?;
+        if terminating {
             self.signal(libc::SIGTERM)?;
             let grace = Instant::now();
             while !self.exited()? && grace.elapsed() < c.grace {
@@ -194,7 +218,9 @@ impl Worker {
         self.signal(libc::SIGKILL)?;
         let status = self.child.wait()?;
         self.reaped = true;
-        Ok(if timed_out {
+        Ok(if unhealthy {
+            "unhealthy"
+        } else if terminating {
             "timeout"
         } else if status.success() {
             "success"
@@ -212,6 +238,12 @@ impl Drop for Worker {
         }
     }
 }
+fn pause(delay: Duration) {
+    let start = Instant::now();
+    while !stopping() && start.elapsed() < delay {
+        thread::sleep(TICK);
+    }
+}
 fn supervise(c: Config) -> io::Result<u8> {
     install()?;
     let lock = OpenOptions::new()
@@ -222,10 +254,17 @@ fn supervise(c: Config) -> io::Result<u8> {
         .custom_flags(libc::O_NOFOLLOW)
         .open(".exitd.lock")?;
     lock.try_lock().map_err(io::Error::from)?;
+    if !c.start_after.is_zero() {
+        publish("scheduled", 0, 0, c.start_after)?;
+        pause(c.start_after);
+    }
     let mut delay = c.delay;
     for attempt in 1..=c.attempts {
         if stopping() {
             return stopped(attempt - 1);
+        }
+        if c.heartbeat.is_some() {
+            take_pulse()?;
         }
         let outcome = match Command::new(&c.argv[0])
             .args(&c.argv[1..])
@@ -252,10 +291,7 @@ fn supervise(c: Config) -> io::Result<u8> {
         }
         if attempt < c.attempts {
             publish("backoff", attempt, 0, delay)?;
-            let start = Instant::now();
-            while !stopping() && start.elapsed() < delay {
-                thread::sleep(TICK);
-            }
+            pause(delay);
             delay = (delay * 2).min(c.cap);
         }
     }

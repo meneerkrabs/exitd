@@ -20,6 +20,8 @@ Pass each option once before `--`. Values are positive integers.
 
 | Option | Default | Maximum | Meaning |
 |---|---:|---:|---|
+| `--start-after-ms` | immediate | 86400000 | Interruptible wait before the first launch, lock held |
+| `--heartbeat-ms` | off | 86400000 | Maximum silence between local pulses |
 | `--attempts` | 3 | 100 | Total launches including the first |
 | `--timeout-ms` | 300000 | 86400000 | Per-attempt runtime after spawn |
 | `--grace-ms` | 2000 | 60000 | Wait after TERM for the leader to exit |
@@ -39,14 +41,32 @@ the direct child before retrying. Normal completion also clears the group.
 Use a trusted, writable local directory. Reserve `.exitd.lock` (advisory lock;
 do not unlink), `.exitd.next` (temporary) and `.exitd.status` (atomic snapshot).
 `status` prints the last snapshot, not a liveness guarantee: it can be stale
-after a crash. States: running, backoff, success, failed, spawn_error, timeout,
+after a crash. States: scheduled (attempt 0), running, unhealthy, backoff, success, failed, spawn_error, timeout,
 stopped. Arguments and environment are not written into the snapshot.
 
 Use trusted UTF-8 commands. No implicit shell; the worker inherits environment,
 stdout and stderr, with null stdin. This is not a sandbox. Use same-user workers
 that stay in their process group. Detached descendants, supervisor SIGKILL and
 uninterruptible kernel waits are outside cleanup and deadline guarantees.
-There is no hot reload, multi-worker scheduling or application health probe.
+There is no hot reload or concurrent job queue.
+
+## Health and scheduling
+
+With `--heartbeat-ms`, a long-running worker must create `.exitd.beat` in the
+job directory regularly (for example `: > .exitd.beat` after each batch).
+The supervisor unlinks any stale pulse before each launch, then consumes pulses
+by unlinking the file on the monitor tick. Leave ample margin above 10 ms for
+polling and OS scheduling. Multiple pulses can coalesce. A worker may finish
+before the first pulse. Missing the deadline triggers the same group shutdown
+and retry budget as timeout, with outcome `unhealthy`. Pulses never extend the
+absolute runtime limit. Filesystem errors other than absence are supervisor
+errors. Without this option the file is untouched.
+
+For an in-process queue, `exitd::next_ready(&jobs, rank)` selects one eligible
+job. Return `None` to skip it or `Some((priority, id))` to rank it. Lowest
+priority number wins, then lexicographically lowest ID, then input order.
+The caller owns the queue and clock. For offline source vendoring, copy
+`src/lib.rs` as a module alongside `LICENSE`; it needs only `std`.
 
 ## Development
 

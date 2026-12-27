@@ -10,6 +10,8 @@ fn cmd() -> Command {
 #[test]
 fn invalid_config() {
     for flags in [
+        "--heartbeat-ms 0",
+        "--start-after-ms 86400001",
         "--attempts 0",
         "--timeout-ms 0",
         "--oops 5",
@@ -150,4 +152,77 @@ fn interrupt_delay() {
     until(|| proc.try_wait().unwrap().is_some());
     assert_eq!(proc.wait().unwrap().code(), Some(130));
     assert!(d.status().contains("state=stopped attempt=1"));
+}
+#[test]
+fn scheduled_start() {
+    let d = Dir::new("scheduled");
+    let start = Instant::now();
+    assert!(
+        d.run("--start-after-ms 100")
+            .arg("true")
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(start.elapsed() >= Duration::from_millis(100));
+    let mut proc = d
+        .run("--start-after-ms 3000")
+        .args(["touch", "started"])
+        .spawn()
+        .unwrap();
+    until(|| {
+        fs::read_to_string(d.0.join(".exitd.status"))
+            .is_ok_and(|s| s.contains("scheduled attempt=0"))
+    });
+    assert_eq!(unsafe { libc::kill(proc.id() as i32, libc::SIGTERM) }, 0);
+    until(|| proc.try_wait().unwrap().is_some());
+    assert_eq!(proc.wait().unwrap().code(), Some(143));
+    assert!(!d.0.join("started").exists());
+    assert!(d.status().contains("stopped attempt=0"));
+}
+#[test]
+#[ignore = "run as a subprocess by heartbeat_recovery"]
+fn pulse_worker() {
+    assert!(!std::path::Path::new(".exitd.beat").exists());
+    if !std::path::Path::new("leader").exists() {
+        unsafe {
+            libc::signal(libc::SIGTERM, libc::SIG_IGN);
+        }
+        fs::write("leader", std::process::id().to_string()).unwrap();
+        thread::sleep(Duration::from_secs(6));
+        panic!("not stopped");
+    }
+    for _ in 0..10 {
+        fs::write(".exitd.beat", b"").unwrap();
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+#[test]
+fn heartbeat_recovery() {
+    let d = Dir::new("beat");
+    fs::write(d.0.join(".exitd.beat"), "old").unwrap();
+    let flags = "--heartbeat-ms 750 --timeout-ms 5000 --grace-ms 50 --delay-ms 10";
+    let result = d
+        .run(flags)
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "pulse_worker", "--ignored"])
+        .status()
+        .unwrap();
+    assert!(result.success(), "{}", d.status());
+    assert!(d.status().contains("success attempt=2"), "{}", d.status());
+    let pid = fs::read_to_string(d.0.join("leader"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(
+        d.run("--heartbeat-ms 100 --attempts 1 --timeout-ms 2000")
+            .args(["sleep", "3"])
+            .status()
+            .unwrap()
+            .code(),
+        Some(1)
+    );
+    assert!(d.status().contains("state=unhealthy"));
 }
