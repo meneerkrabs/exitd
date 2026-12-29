@@ -74,3 +74,17 @@ The caller owns the queue and clock. For offline source vendoring, copy
 `cargo clippy --frozen --all-targets -- -D warnings`. Tests use temporary
 folders, local shell workers and real signals. CI checks every resolved crate's
 license. MIT; the only external crate is `libc` (MIT OR Apache-2.0).
+
+## Package
+
+`ci/package.sh` runs the tests, packages `exitd-0.1.0.crate` with
+`cargo package --locked`, builds the release binary and writes both with
+`toolchain.txt` and `SHA256SUMS` into `OUT`. Run it from a clean checkout of one
+commit; Cargo stamps the crate with a fixed mtime, so the digest depends only on
+the commit and the Cargo version. `ci/verify-package.sh` fails closed unless the
+crate holds only `src/`, `tests/`, `README.md`, `LICENSE`, the manifest and the
+lockfile, matches the checkout byte for byte, records the HEAD commit in
+`.cargo_vcs_info.json`, packages again to the same digest and the binary answers
+`--help`. The `Verified packages` workflow runs both on `main`, publishes the
+files as `packages-<commit>` and attests build provenance. Install from the
+crate with `cargo install --locked exitd-0.1.0.crate`.
